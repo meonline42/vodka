@@ -41,6 +41,8 @@ const MK_MBUTTON: usize = 0x0010;
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
 /// How long a click's button is pressed.
 const PULSE: Duration = Duration::from_millis(80);
+/// Between the bumper presses of a click on a tab: each switches the page.
+const TAB_GAP: Duration = Duration::from_millis(250);
 /// A wheel notch on a menu: pressed this long, then let go this long.
 const WHEEL_PULSE: Duration = Duration::from_millis(70);
 const WHEEL_GAP: Duration = Duration::from_millis(40);
@@ -179,6 +181,11 @@ struct Ui {
     wheel_free_at: Option<Instant>,
     /// A menu click, sent once the hover's d-pad steps are done.
     a_after_steps: bool,
+    /// Bumper presses still to send for a click on a tab (positive: RB).
+    tab_steps: i32,
+    tab_now: Option<(bool, Instant)>,
+    /// A map press to check against the map's tab bar on the pad poll.
+    map_press_check: bool,
 }
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -195,6 +202,9 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     wheel_now: None,
     wheel_free_at: None,
     a_after_steps: false,
+    tab_steps: 0,
+    tab_now: None,
+    map_press_check: false,
 });
 
 /// Move a menu's focus by `steps` d-pad presses (positive: up), replacing
@@ -267,7 +277,11 @@ impl Ui {
     /// the change is never a click in it).
     fn sync(&mut self, mode: UiMode) {
         if self.mode != mode {
-            *self = Ui { mode, ..Default::default() };
+            // Tab presses go on across the switch between the map and the
+            // pause menu's other tabs that they cause.
+            let keep = self.mode != UiMode::None && mode != UiMode::None;
+            let (tab_steps, tab_now) = if keep { (self.tab_steps, self.tab_now) } else { (0, None) };
+            *self = Ui { mode, tab_steps, tab_now, ..Default::default() };
             clear_map_inputs();
             if mode != UiMode::Map {
                 set_map_cursor_active(false);
@@ -358,6 +372,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             if map {
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
+                ui.map_press_check = true;
             } else {
                 // Sent from the pad poll, once the hover has moved the focus
                 // to the row under the cursor.
@@ -432,10 +447,36 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     let steps_busy = ui.wheel_steps != 0 || ui.wheel_now.is_some() || ui.wheel_free_at.is_some_and(|t| now < t);
     if ui.a_after_steps && !steps_busy {
         ui.a_after_steps = false;
-        ui.pulse(A);
-        buttons |= A;
+        // A click on a tab bar switches tabs with the bumpers instead.
+        if let Some(steps) = crate::mouselook::tab_click_steps(cursor_norm()) {
+            ui.tab_steps = steps.clamp(-16, 16);
+        } else {
+            ui.pulse(A);
+            buttons |= A;
+        }
     }
-    if mode == UiMode::Menu && ui.lmb.down && !ui.a_after_steps && !steps_busy {
+    let map_press = std::mem::take(&mut ui.map_press_check) && mode == UiMode::Map;
+    if map_press && let Some(steps) = crate::mouselook::tab_click_steps(cursor_norm()) {
+        // On the map's tab bar: switch tabs, no map click or drag.
+        ui.lmb = Held::default();
+        ui.tab_steps = steps.clamp(-16, 16);
+    }
+    if let Some((_, since)) = ui.tab_now
+        && now.duration_since(since) >= WHEEL_PULSE
+    {
+        ui.tab_now = None;
+        ui.wheel_free_at = Some(now + TAB_GAP);
+    }
+    if ui.tab_now.is_none() && ui.tab_steps != 0 && ui.wheel_free_at.is_none_or(|t| now >= t) {
+        let next = ui.tab_steps > 0;
+        ui.tab_steps -= if next { 1 } else { -1 };
+        ui.tab_now = Some((next, now));
+    }
+    if let Some((next, _)) = ui.tab_now {
+        buttons |= if next { RIGHT_SHOULDER } else { LEFT_SHOULDER };
+    }
+    let tab_busy = ui.tab_now.is_some() || ui.tab_steps != 0;
+    if mode == UiMode::Menu && ui.lmb.down && !ui.a_after_steps && !steps_busy && !tab_busy {
         buttons |= A;
     }
     if ui.rmb {

@@ -1865,14 +1865,60 @@ unsafe extern "C" fn focus_list_taken(regs: *mut Regs) {
     }
 }
 
-/// A widget whose vtable lies in the title's image: guards walks over widget
-/// trees against stale or foreign child pointers.
+/// `len` bytes at `at` are committed and readable. The widget walks below
+/// meet stale child pointers (the map's tree has some), so each is checked
+/// before it is read. Remembers the last regions found readable.
+fn readable(at: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
+        PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    thread_local! {
+        static SPANS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !ptr_ok(at) {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    if SPANS.with(|s| s.borrow().iter().any(|&(a, b)| at >= a && end <= b)) {
+        return true;
+    }
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query only.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+        return false;
+    }
+    let ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+    let (a, b) = (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64);
+    if info.Protect & ok == 0 || end > b {
+        return false;
+    }
+    SPANS.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() >= 64 {
+            s.remove(0);
+        }
+        s.push((a, b));
+    });
+    true
+}
+
+/// A readable widget whose vtable lies in the title's image: guards walks
+/// over widget trees against stale or foreign child pointers.
 unsafe fn widget_sane(base: usize, w: u64) -> bool {
-    // SAFETY: checked pointer.
-    ptr_ok(w) && {
+    // SAFETY: checked readable.
+    readable(w, 0x200) && {
         let vt = unsafe { (w as *const u64).read_unaligned() };
         vt >= base as u64 && vt < base as u64 + 0x0c00_0000
     }
+}
+
+/// A sane widget with the row highlight among its children.
+unsafe fn has_row_highlight(base: usize, w: u64) -> bool {
+    let hl = (base as u64).wrapping_add(ROW_HIGHLIGHT_VTABLE);
+    // SAFETY: sane children only.
+    unsafe { widget_kids(base, w).iter().any(|&k| (k as *const u64).read_unaligned() == hl) }
 }
 
 unsafe fn widget_kids(base: usize, w: u64) -> Vec<u64> {
@@ -1880,7 +1926,7 @@ unsafe fn widget_kids(base: usize, w: u64) -> Vec<u64> {
     unsafe {
         let count = ((w + 0x16c) as *const i32).read_unaligned();
         let children = ((w + 0x170) as *const u64).read_unaligned();
-        if !(1..=64).contains(&count) || !ptr_ok(children) {
+        if !(1..=64).contains(&count) || !readable(children, count as u64 * 8) {
             return Vec::new();
         }
         (0..count as usize)
@@ -1899,7 +1945,7 @@ unsafe fn scan_lists(base: usize, w: u64, depth: u32, out: &mut Vec<u64>) {
             return;
         }
         let kids = widget_kids(base, w);
-        if kids.iter().filter(|&&c| widget_visible(c) && row_has_highlight(base, c)).count() >= 2 {
+        if kids.iter().filter(|&&c| widget_visible(c) && has_row_highlight(base, c)).count() >= 2 {
             out.push(w);
             return;
         }
@@ -1909,11 +1955,97 @@ unsafe fn scan_lists(base: usize, w: u64, depth: u32, out: &mut Vec<u64>) {
     }
 }
 
+/// A click on a tab bar (the tabs at the top of Settings): the bumper presses
+/// that take the selected tab to the one under the cursor (positive: RB,
+/// next). `None` when the cursor isn't over a tab bar. A tab bar is a row of
+/// three or more widgets of one kind whose ids (`+0x134`) include the
+/// selection its parent holds (`+0x1d0`).
+pub(crate) fn tab_click_steps([nx, ny]: [f32; 2]) -> Option<i32> {
+    let base = BASE.load(Ordering::Acquire);
+    let root = MENU_ROOT.load(Ordering::Relaxed);
+    if base == 0 || root == 0 {
+        return None;
+    }
+    fn find(base: usize, w: u64, depth: u32, px: f32, py: f32) -> Option<i32> {
+        // SAFETY: sane widgets only.
+        unsafe {
+            if depth > 18 || !widget_sane(base, w) || !widget_visible(w) {
+                return None;
+            }
+            rect_area_at(widget_bounds(base, w)?, px, py)?;
+            let kids = widget_kids(base, w);
+            if kids.len() >= 3 {
+                let vt0 = (kids[0] as *const u64).read_unaligned();
+                let bs: Vec<Option<[f32; 4]>> = kids.iter().map(|&k| widget_bounds(base, k)).collect();
+                let parent = ((w + 0x70) as *const u64).read_unaligned();
+                if kids.iter().all(|&k| (k as *const u64).read_unaligned() == vt0)
+                    && bs.iter().all(|b| b.is_some_and(|b| bs[0].is_some_and(|f| (b[1] - f[1]).abs() < 1.0)))
+                    && widget_sane(base, parent)
+                {
+                    let sel = ((parent + 0x1d0) as *const u32).read_unaligned();
+                    let ids: Vec<u32> = kids.iter().map(|&k| ((k + 0x134) as *const u32).read_unaligned()).collect();
+                    // Settings: the parent holds the selected tab's id. The
+                    // map: the selected tab alone shows its underline, so it
+                    // is the one tab with a different number of visible parts.
+                    let current = ids.iter().position(|&id| id != 0 && id == sel).or_else(|| {
+                        let shown: Vec<usize> = kids.iter().map(|&k| visible_parts(base, k, 0)).collect();
+                        let odd: Vec<usize> = (0..shown.len())
+                            .filter(|&i| shown.iter().enumerate().all(|(j, &n)| j == i || n != shown[i]))
+                            .collect();
+                        let others_equal = |i: usize| shown.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &n)| n).collect::<std::collections::BTreeSet<_>>().len() == 1;
+                        match odd[..] {
+                            [i] if others_equal(i) => Some(i),
+                            _ => None,
+                        }
+                    });
+                    if let Some(current) = current
+                        && let Some(target) = bs.iter().position(|b| b.is_some_and(|b| rect_area_at(b, px, py).is_some()))
+                    {
+                        return Some(target as i32 - current as i32);
+                    }
+                }
+            }
+            kids.into_iter().find_map(|c| find(base, c, depth + 1, px, py))
+        }
+    }
+    let (px, py) = unsafe { ui_point(base, root, [nx, ny]) }?;
+    find(base, root, 0, px, py)
+}
+
+/// The cursor (0..1 over the client area) in the UI space of a visible root
+/// widget, which spans the screen.
+unsafe fn ui_point(base: usize, root: u64, [nx, ny]: [f32; 2]) -> Option<(f32, f32)> {
+    // SAFETY: a sane widget.
+    unsafe {
+        if !widget_sane(base, root) || !widget_visible(root) {
+            return None;
+        }
+        let [x, y, w, h] = widget_bounds(base, root)?;
+        (w > 0.0 && h > 0.0).then_some((x + nx * w, y + ny * h))
+    }
+}
+
+/// Visible widgets in the subtree of `w` (four levels).
+unsafe fn visible_parts(base: usize, w: u64, depth: u32) -> usize {
+    // SAFETY: sane widgets only.
+    unsafe {
+        if depth > 4 || !widget_sane(base, w) || !widget_visible(w) {
+            return 0;
+        }
+        1 + widget_kids(base, w).into_iter().map(|c| visible_parts(base, c, depth + 1)).sum::<usize>()
+    }
+}
+
 /// The hover on the input poll. On a visible vertical list under the cursor,
 /// steps the focus with the d-pad from the focused row (its highlight in the
 /// focused state) to the row under the cursor; a click waits for the steps.
 pub(crate) fn hover_poll() {
-    if ui_mode() != UiMode::Menu || !mm::menu_steps_idle() {
+    let mode = ui_mode();
+    if mode == UiMode::None {
+        // Back in the game: the next menu brings its own root.
+        MENU_ROOT.store(0, Ordering::Relaxed);
+    }
+    if mode != UiMode::Menu || !mm::menu_steps_idle() {
         return;
     }
     let base = BASE.load(Ordering::Acquire);
@@ -1921,8 +2053,8 @@ pub(crate) fn hover_poll() {
     if base == 0 || root == 0 {
         return;
     }
-    let Some([nx, ny]) = mm::take_hover_if_moved() else { return };
-    let (px, py) = (nx * 3840.0, ny * 2160.0);
+    let Some(cursor) = mm::take_hover_if_moved() else { return };
+    let Some((px, py)) = (unsafe { ui_point(base, root, cursor) }) else { return };
     let hl_vt = (base as u64).wrapping_add(ROW_HIGHLIGHT_VTABLE);
     // SAFETY: sane widgets only.
     unsafe {
